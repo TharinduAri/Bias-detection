@@ -8,27 +8,22 @@ from typing import Any
 import httpx
 import xml.etree.ElementTree as ET
 
-from src.collection.core.utils import (
-    is_article_url, domain_of, parse_metadata_datetime, strip_html, tag_name
-)
-from src.collection.core.http_client import (
-    fetch, fetch_xml, set_semaphore, GhostResponseError, DiscoveryError
-)
 from src.collection.core.extraction import extract_with_trafilatura
+from src.collection.core.http_client import fetch, fetch_xml
+from src.collection.core.playwright_client import extract_with_playwright
+from src.collection.core.utils import (
+    domain_of,
+    is_article_url,
+    parse_metadata_datetime,
+    strip_html,
+    tag_name,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class BaseOutletScraper(ABC):
-    """Abstract base for a per-outlet scraper.
-
-    Subclasses must implement:
-        discover_urls()   — URL discovery (sitemap / RSS / API / crawler)
-        extract_content() — article-level content extraction
-
-    They may optionally override:
-        should_skip_url() — extra outlet-specific URL filter
-    """
+    """Abstract base for a per-outlet scraper."""
 
     name: str = ""
     url: str = ""
@@ -37,8 +32,6 @@ class BaseOutletScraper(ABC):
         self.name = name
         self.url = url.rstrip("/")
         self._domain = domain_of(url)
-
-    # -- Public API --------------------------------------------------------- #
 
     @abstractmethod
     async def discover_urls(
@@ -52,25 +45,17 @@ class BaseOutletScraper(ABC):
     async def extract_content(
         self, url: str, client: httpx.AsyncClient
     ) -> dict[str, str]:
-        """Fetch url and return {text, title, date, raw_html}.
-
-        Default implementation: HTTP GET → trafilatura.
-        Override for outlets that need a different extraction path.
-        """
-        resp = await fetch(client, url)
-        raw_html = resp.text
-        result = extract_with_trafilatura(raw_html, url)
-        result["raw_html"] = raw_html
-        return result
+        return await self._extract_article_payload(url, client)
 
     def should_skip_url(self, url: str) -> bool:
-        """Return True to skip a candidate URL.  Default: SKIP_PATTERNS check."""
         return not is_article_url(url)
 
-    # -- Shared helpers available to subclasses ----------------------------- #
-
-    def _article_stub(self, url: str, date: datetime | None = None,
-                      title: str = "") -> dict[str, str]:
+    def _article_stub(
+        self,
+        url: str,
+        date: datetime | None = None,
+        title: str = "",
+    ) -> dict[str, str]:
         return {
             "outlet": self.name,
             "url": url,
@@ -83,6 +68,34 @@ class BaseOutletScraper(ABC):
 
     async def _fetch_xml(self, client: httpx.AsyncClient, url: str) -> ET.Element | None:
         return await fetch_xml(client, url)
+
+    async def _extract_article_payload(
+        self,
+        url: str,
+        client: httpx.AsyncClient,
+        *,
+        follow_redirects: bool = True,
+        extra_headers: dict[str, str] | None = None,
+        allow_playwright: bool = True,
+    ) -> dict[str, str]:
+        if allow_playwright:
+            try:
+                playwright_payload = await extract_with_playwright(url)
+                if playwright_payload is not None:
+                    return playwright_payload
+            except Exception as exc:
+                logger.debug("[%s] Playwright extraction failed for %s: %s", self.name, url, exc)
+
+        resp = await fetch(
+            client,
+            url,
+            follow_redirects=follow_redirects,
+            extra_headers=extra_headers,
+        )
+        raw_html = resp.text
+        result = extract_with_trafilatura(raw_html, url)
+        result["raw_html"] = raw_html
+        return result
 
     def _parse_dt(self, value: Any) -> datetime | None:
         return parse_metadata_datetime(value)

@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import text
+from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -20,6 +20,7 @@ router = APIRouter(
 STAGES = [
     {"key": "scraper", "label": "Scraping articles"},
 ]
+SCRAPE_METHODS = {"auto", "playwright", "http"}
 
 _state_lock = threading.Lock()
 _scrape_log_table_ready = False
@@ -44,6 +45,23 @@ def _update_state(**kwargs):
 def _append_log(line: str):
     with _state_lock:
         _pipeline_state["logs"].append(line)
+
+
+def _resolve_scraper_python_executable() -> str:
+    configured = (os.getenv("SCRAPER_PYTHON_EXECUTABLE") or "").strip()
+    if configured:
+        return configured
+    return sys.executable
+
+
+def _resolve_method(method: str | None) -> str:
+    normalized = (method or "auto").strip().lower()
+    if normalized not in SCRAPE_METHODS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid scrape method '{normalized}'. Use one of: auto, playwright, http.",
+        )
+    return normalized
 
 
 def _ensure_scrape_log_table() -> None:
@@ -103,9 +121,14 @@ def _persist_scrape_run_log(
         session.close()
 
 
-def run_scraper_task():
+def run_scraper_task(
+    target_outlet: str | None = None,
+    scrape_method: str = "auto",
+    days_back: int | None = None,
+):
     backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    script_path = os.path.join(backend_dir, "src", "collection", "scraper.py")
+    python_exec = _resolve_scraper_python_executable()
+    normalized_method = _resolve_method(scrape_method)
     started_at = datetime.utcnow()
     run_logs: List[str] = ["Scraper started..."]
     run_status = "done"
@@ -121,7 +144,30 @@ def run_scraper_task():
         error=None,
     )
 
-    cmd = [sys.executable, "-m", "src.collection.scraper"]
+    run_logs.append(f"Python executable: {python_exec}")
+    _append_log(f"Python executable: {python_exec}")
+    run_logs.append(f"Scrape method: {normalized_method}")
+    _append_log(f"Scrape method: {normalized_method}")
+    if target_outlet:
+        run_logs.append(f"Target outlet: {target_outlet}")
+        _append_log(f"Target outlet: {target_outlet}")
+    if days_back is not None:
+        run_logs.append(f"Days back: {days_back}")
+        _append_log(f"Days back: {days_back}")
+
+    cmd = [python_exec, "-m", "src.collection.scraper"]
+    if target_outlet:
+        cmd.extend(["--outlet", target_outlet])
+    cmd.extend(["--method", normalized_method])
+    if days_back is not None:
+        cmd.extend(["--days-back", str(days_back)])
+
+    env = os.environ.copy()
+    if normalized_method == "http":
+        env["SCRAPE_USE_PLAYWRIGHT"] = "false"
+    elif normalized_method == "playwright":
+        env["SCRAPE_USE_PLAYWRIGHT"] = "true"
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -130,6 +176,7 @@ def run_scraper_task():
             text=True,
             bufsize=1,
             cwd=backend_dir,
+            env=env,
         )
         for line in proc.stdout:  # type: ignore
             stripped = line.rstrip()
@@ -224,6 +271,40 @@ def clean_and_rescrape(background_tasks: BackgroundTasks, db: Session = Depends(
     return {
         "status": "ok",
         "message": "Article table cleaned and scraper started in the background.",
+    }
+
+
+@router.post("/scrape-outlet")
+def scrape_single_outlet(
+    payload: schemas.OutletScrapeRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    with _state_lock:
+        if _pipeline_state["running"]:
+            raise HTTPException(status_code=409, detail="Scraper is already running.")
+
+    method = _resolve_method(payload.method)
+    outlet_name = payload.outlet_name.strip()
+    if not outlet_name:
+        raise HTTPException(status_code=422, detail="outlet_name is required")
+
+    exists = (
+        db.query(models.Outlet.id)
+        .filter(func.lower(models.Outlet.name) == outlet_name.lower())
+        .first()
+    )
+    if not exists:
+        raise HTTPException(status_code=404, detail=f'Outlet not found in DB: "{outlet_name}"')
+
+    days_back = payload.days_back
+    if days_back is not None and days_back <= 0:
+        raise HTTPException(status_code=422, detail="days_back must be greater than 0")
+
+    background_tasks.add_task(run_scraper_task, outlet_name, method, days_back)
+    return {
+        "status": "ok",
+        "message": f'Started scraping outlet "{outlet_name}" with method "{method}".',
     }
 
 

@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Literal
 
 class OutletResponse(BaseModel):
     id: int
@@ -145,3 +145,9 @@ class BiasRunLogResponse(BaseModel):
     created_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class OutletScrapeRequest(BaseModel):
+    outlet_name: str
+    method: Literal["auto", "playwright", "http"] = "auto"
+    days_back: Optional[int] = None

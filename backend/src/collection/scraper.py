@@ -25,6 +25,11 @@ from src.collection.core.http_client import (
 )
 from src.collection.core.utils import domain_of
 from src.collection.core.extraction import extract_with_trafilatura
+from src.collection.core.playwright_client import (
+    extract_with_playwright,
+    start_playwright_runtime,
+    stop_playwright_runtime,
+)
 from src.collection.discovery.sitemap import collect_articles_from_sitemaps
 from src.collection.discovery.wordpress import fetch_wordpress_api_payload
 
@@ -40,6 +45,7 @@ SAVE_CHUNK_SIZE = int(os.getenv("SAVE_CHUNK_SIZE", "100"))
 OUTLET_DISCOVERY_TIMEOUT_SECONDS = int(os.getenv("OUTLET_DISCOVERY_TIMEOUT_SECONDS", "300"))
 ARTICLE_SCRAPE_TIMEOUT_SECONDS = int(os.getenv("ARTICLE_SCRAPE_TIMEOUT_SECONDS", "25"))
 STRICT_RECENT_ONLY = os.getenv("STRICT_RECENT_ONLY", "true").strip().lower() == "true"
+SCRAPE_METHODS = {"auto", "playwright", "http"}
 
 
 @dataclass
@@ -311,13 +317,37 @@ async def scrape_article_payload(url: str, client: httpx.AsyncClient) -> dict[st
     if wp_payload is not None:
         return wp_payload
 
+    pw_payload = await extract_with_playwright(url)
+    if pw_payload is not None:
+        return pw_payload
+
     response = await fetch(client, url)
     raw_html = response.text
 
     return extract_with_trafilatura(raw_html, url)
 
 
-async def collect_data(days_back=DAYS_BACK, target_outlet: str | None = None):
+def _normalize_method_preference(method: str | None) -> str:
+    normalized = (method or "auto").strip().lower()
+    if normalized not in SCRAPE_METHODS:
+        logging.warning("Unknown scrape method '%s'. Falling back to 'auto'.", normalized)
+        return "auto"
+    return normalized
+
+
+async def collect_data(
+    days_back=DAYS_BACK,
+    target_outlet: str | None = None,
+    method_preference: str = "auto",
+):
+    method_preference = _normalize_method_preference(method_preference)
+    use_playwright = method_preference in {"auto", "playwright"}
+    os.environ["SCRAPE_USE_PLAYWRIGHT"] = "true" if use_playwright else "false"
+    logging.info(
+        "Scrape execution mode: method=%s, playwright_enabled=%s",
+        method_preference,
+        use_playwright,
+    )
     all_articles: list[dict[str, str]] = []
     run = _RunSummary()
     clear_blocked_paths()
@@ -338,6 +368,8 @@ async def collect_data(days_back=DAYS_BACK, target_outlet: str | None = None):
     await asyncio.to_thread(replay_fallback_articles)
 
     try:
+        if use_playwright:
+            await start_playwright_runtime()
         timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
         async with httpx.AsyncClient(timeout=timeout) as client:
 
@@ -387,17 +419,16 @@ async def collect_data(days_back=DAYS_BACK, target_outlet: str | None = None):
                 site_url = article.get("_site_url", "")
 
                 payload: dict[str, str] | None = None
-                scraper_error: Exception | None = None
+                primary_error: Exception | None = None
 
-                if site_url:
-                    try:
-                        scraper = _build_outlet_scraper(outlet_name, site_url)
-                        payload = await asyncio.wait_for(
-                            scraper.extract_content(url, client),
-                            timeout=float(ARTICLE_SCRAPE_TIMEOUT_SECONDS),
-                        )
-                    except Exception as exc:
-                        scraper_error = exc
+                existing_text = article.get("text")
+                if isinstance(existing_text, str) and len(existing_text.strip()) > 50:
+                    payload = {
+                        "text": existing_text,
+                        "raw_html": str(article.get("raw_html", "")),
+                        "title": str(article.get("title", "")),
+                        "date": str(article.get("date", "")),
+                    }
 
                 if payload is None:
                     try:
@@ -405,9 +436,19 @@ async def collect_data(days_back=DAYS_BACK, target_outlet: str | None = None):
                             scrape_article_payload(url, client),
                             timeout=float(ARTICLE_SCRAPE_TIMEOUT_SECONDS),
                         )
+                    except Exception as exc:
+                        primary_error = exc
+
+                if payload is None and site_url:
+                    scraper = _build_outlet_scraper(outlet_name, site_url)
+                    try:
+                        payload = await asyncio.wait_for(
+                            scraper.extract_content(url, client),
+                            timeout=float(ARTICLE_SCRAPE_TIMEOUT_SECONDS),
+                        )
                     except Exception:
-                        if scraper_error is not None:
-                            raise scraper_error
+                        if primary_error is not None:
+                            raise primary_error
                         raise
 
                 processed = dict(article)
@@ -501,6 +542,8 @@ async def collect_data(days_back=DAYS_BACK, target_outlet: str | None = None):
             run.log()
 
     finally:
+        if use_playwright:
+            await stop_playwright_runtime()
         set_semaphore(None) # type: ignore # Clear
 
 
@@ -508,11 +551,24 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Run the media scraper.")
     parser.add_argument("--outlet", type=str, help="Target outlet name to scrape")
+    parser.add_argument(
+        "--method",
+        type=str,
+        default="auto",
+        choices=sorted(SCRAPE_METHODS),
+        help="Scrape method preference: auto, playwright, or http",
+    )
     parser.add_argument("--days-back", type=int, default=DAYS_BACK, help="Number of days to look back for articles")
     args = parser.parse_args()
 
     try:
-        asyncio.run(collect_data(days_back=args.days_back, target_outlet=args.outlet))
+        asyncio.run(
+            collect_data(
+                days_back=args.days_back,
+                target_outlet=args.outlet,
+                method_preference=args.method,
+            )
+        )
     except Exception as e:
         sentry_sdk.capture_exception(e)
         raise

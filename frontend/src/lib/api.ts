@@ -54,6 +54,8 @@ export interface PipelineStatus {
   error: string | null;
 }
 
+export type ScrapeMethod = "auto" | "playwright" | "http";
+
 export interface ScrapeRunLogData {
   id: number;
   started_at: string;
@@ -156,6 +158,30 @@ export async function triggerCleanScrape(): Promise<{ status: string; message: s
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     throw new Error(body?.detail || "Failed to trigger clean and scrape");
+  }
+  return res.json();
+}
+
+export async function triggerOutletScrape(
+  outletName: string,
+  method: ScrapeMethod,
+  daysBack?: number
+): Promise<{ status: string; message: string }> {
+  const res = await fetch(`${API_BASE_URL}/system/scrape-outlet`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      outlet_name: outletName,
+      method,
+      days_back: daysBack ?? null,
+    }),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail || "Failed to trigger outlet scrape");
   }
   return res.json();
 }

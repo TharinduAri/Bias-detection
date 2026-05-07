@@ -1,6 +1,7 @@
 prisma
 python-dotenv
 httpx
+playwright
 tenacity
 trafilatura
 sentry-sdk
